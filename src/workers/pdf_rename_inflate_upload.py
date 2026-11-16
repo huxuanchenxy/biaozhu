@@ -28,10 +28,14 @@ pdf_rename_inflate_upload.py —— 批量：MinIO 里的 PDF 重命名(_sssss) 
   装了 PyMuPDF（pip install pymupdf）就按真内核判；没装自动降级成零依赖的「尾部指针判定」
   （只查尾部 1KB 窗口内有没有一条可用的 startxref——恰好就是旧规则产物被判坏的那一条），
   启动横幅里会写明用的哪种口径，不假装校验过。
-  拦不拦看「双检」结果：
-    产物坏而原件不坏 → 是我们改坏的，拦住不上传（连 _sssss 也不建，下次重跑还会重试）；
-    原件本身就坏 → 源件毛病（膨胀只追加不改写，这类 refix 也修不好），照常上传并记进 source_bad，
-                  不让一个源件问题卡住整批。
+  拦不拦看「双检」结果（任何一条成立都不上传，桶里的原件与 _sssss 都保持原样）：
+    产物坏而原件好 → 是我们改坏的，拦住不上传（连 _sssss 也不建，下次重跑还会重试）；
+    原件本身就坏 → 源件毛病（膨胀只追加不改写，修不好，覆盖上去只是把一份 8~10MB 的废件
+                  写进桶——2026-11-16 KR20030005432A.pdf 就是这么被覆盖成 8.7MB 的），
+                  状态记 SOURCEBAD、不上传，交回源头处理或用 --rewrite 先重建 xref。
+    源件坏的判据有两条，任一成立即算：内核判坏，或尾部根本没有可验真的 startxref
+                  （_tail_startxref 返回 None）。后者专治 KR20030005432A.pdf 那种
+                  「内核靠扫全文重建才读得到、只报 XREF_REBUILT、看着像正常」的件。
   判据三档绝不混（都是实测出来的）：
     致命→判坏：尾部指针根本不可用。bad.pdf 属此：真指针被推到距尾 9.4MB（尾部回搜 1KB 找不到），
             WPS 报损坏，而浏览器/pdf.js 自己扫全文重建所以看着正常——只按“能不能打开”判会全部漏报。
@@ -40,7 +44,8 @@ pdf_rename_inflate_upload.py —— 批量：MinIO 里的 PDF 重命名(_sssss) 
             而 startxref 距尾只 23 字节、指向确实是 xref 表，WPS 实测正常打开——拦它就是把好件判废。
     琐碎→可疑：书签树坏节点、缺字形回退字体。15DZ2260300-01.pdf 只有这一条告警、WPS 实测能打开，
             跟着判坏会大面积误杀，所以默认只记录不拦（要连可疑也拦：--verify-strict）。
-  日志里不区分后面两档：只写「正常 / 打不开」——能开就算正常，只有致命档才写打不开。
+  日志里可疑档写成「正常(CODE)」，干净件才写「正常」——CODE 是为了让「看着正常其实有毛病」的
+  件在流水里能一眼拎出来；只有致命档才写「打不开」。源件坏的件整行状态是 SOURCEBAD。
 
 用法（Windows 用 python，Linux 用 python3 或 ./本文件）：
   # MinIO 地址必须先给出（脚本里不写死）：每条命令带 --endpoint，或先 export/set 环境变量：
@@ -1264,36 +1269,49 @@ def _vshort(lv: str, cd: str, nt: str) -> str:
     if lv == _V_SKIP:
         return "未校验"
     if lv != _V_BAD:
-        return "正常"
+        # 可疑档也写「正常」，但把 code 带上：不带的话 XREF_REBUILT / MINOR_WARN 在日志里
+        # 跟真干净件长得一模一样，「源件其实是坏的、只是没被判坏」这种误判就看不出来了
+        return "正常" if cd == "CLEAN" else "正常(%s)" % cd
     why = nt.split("：", 1)[1] if "：" in nt else nt
     return "打不开(%s)" % why.split("（")[0].strip()[:60]
 
 
 def verify_pair(fname: str, src: bytes, out: bytes, src_name: str) -> tuple:
-    """上传前双检：先测原件基线、再测产物。返回 (是否拦下, 日志列文本, 两边是否都能打开)。
+    """上传前双检：先测原件基线、再测产物。返回 (源件坏→跳过, 日志列文本, 两边是否都能打开)。
 
-    只有一种情况拦：产物判坏而原件不坏——那是我们改坏的，绝不上传。
-    原件本来就坏（源件问题）照常上传并记 source_bad：这类连 refix 也修不好（膨胀只追加不改写），
-    拦下来只会让整批卡在一个源件毛病上，应当交回源头处理。
-    双检口径还能防一类误杀：有些成品只是「原件自带的书签树小瑕」，没有基线就会错算到膨胀头上。
+    源件坏就跳过，不上传任何东西：膨胀只追加不改写，源件的毛病原样留在产物里，
+    覆盖上去只是把一份 8~10MB 的废文件写进桶（2026-11-16 KR20030005432A.pdf 就是这么被
+    覆盖成了 8.7MB 打不开的件）。这类件的正路是 --rewrite 先重建 xref，或者交回源头重取。
+    源件判坏有两条证据，任一成立即跳过：
+      1) 内核口径判坏（OPEN_FAIL/XREF_FATAL），或尾部指针口径查不到可用 startxref；
+      2) 尾部无可验真的 startxref（_tail_startxref 返回 None）—— 膨胀补不出结尾，产物必是废件。
+         KR20030005432A.pdf 属这条：内核只报 XREF_REBUILT（慎读成“正常”），
+         但源件尾部根本没有能验真的指针，MuPDF 自己也是靠扫全文重建才读到的。
+    源件正常时不跳：产物坏（被我们改坏）、或产物可疑且 --verify-strict 时，同样跳过不上传。
     """
     if _verify_mode == "off":
         return False, "未校验", True
     lv_src, cd_src, nt_src = verify_pdf(src)
     lv_out, cd_out, nt_out = verify_pdf(out)
-    blocked = (lv_out == _V_BAD and lv_src != _V_BAD) or (_verify_strict and lv_out == _V_SUSP)
+    src_tail_bad = _tail_startxref(src) is None      # 源件尾部指针不可用（纯追加补不出结尾）
+    src_bad = lv_src == _V_BAD or src_tail_bad
+    out_bad = lv_out == _V_BAD or (_verify_strict and lv_out == _V_SUSP)
     note = f"源件{_vshort(lv_src, cd_src, nt_src)}/产物{_vshort(lv_out, cd_out, nt_out)}"
-    if blocked and lv_out != _V_BAD:
-        note += f"（可疑被严格口径拦回：{cd_out}）"
+    if src_tail_bad and lv_src != _V_BAD:
+        note += "（源件尾部无可验真 startxref，膨胀只追加补不出结尾）"
+    if src_bad:
+        note += "（源件问题：不膨胀、不上传）"
+    elif out_bad:
+        note += "（我们改坏的：不覆盖上传）"
     with _lock:
         _stats["verify_checked"] += 1
-        if lv_src == _V_BAD:
+        if src_bad:
             _stats["verify_source_bad"] += 1
         if lv_out == _V_BAD:
             _stats["verify_bad"] += 1
-        if blocked:
+        if src_bad or out_bad:
             _stats["verify_block"] += 1
-    return blocked, note, not (lv_src == _V_BAD or lv_out == _V_BAD)
+    return (src_bad or out_bad), note, not (src_bad or lv_out == _V_BAD)
 
 
 # ---------------- 单文件处理（含并发安全的分类与认领） ----------------
@@ -1302,7 +1320,7 @@ _lock = threading.Lock()
 _stats = {
     "processed": 0, "repaired": 0, "refix": 0, "fail": 0,
     "skip_done": 0, "skip_big": 0, "skip_notpdf": 0, "claim_fail": 0,
-    "skip_notrefix": 0, "rewritten": 0,
+    "skip_notrefix": 0, "rewritten": 0, "skip_sourcebad": 0,
     "plan_new": 0, "plan_repair": 0, "plan_refix": 0,
     "verify_checked": 0, "verify_bad": 0,
     "verify_source_bad": 0, "verify_block": 0,
@@ -1598,11 +1616,12 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
             t_inf = time.time() - t
             # 上传前校验：拿 sidecar 里的原件当基线，只有「原件好好的、我们做的产物坏了」才拦
             t = time.time()
-            blocked, vnote, vclean = verify_pair(fname, data, inflated, src_name)
+            source_bad, vnote, vclean = verify_pair(fname, data, inflated, src_name)
             t_ver = time.time() - t
-            if blocked:
-                log(f"[{idx}/{total}] {mk_fail} {fname}：{verb}产物不过校验，不覆盖 {fname}（{vnote}）")
-                log_failed(fname, f"{verb}产物不过校验：{vnote}", status="BLOCKED")
+            if source_bad:
+                log(f"[{idx}/{total}] {mk_fail} {fname}：{verb}不覆盖 {fname}，源件不过校验（{vnote}）")
+                log_failed(fname, f"{verb}跳过：源件不过校验 {vnote}", status="SOURCEBAD")
+                bump("skip_sourcebad")
                 return
             prog = Progress(f"{fname} 覆盖", len(inflated), quiet, cols, _lock)
             t = time.time()
@@ -1663,11 +1682,12 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
         # 上传前校验：放在「原子认领」之前——拦下的时候连 _sssss 也不建，下次重跑仍会重试，
         # 不会留下一个“已完成”的假标记让后续轮次跳过这个坏产物
         t = time.time()
-        blocked, vnote, vclean = verify_pair(fname, data, inflated, sname)
+        source_bad, vnote, vclean = verify_pair(fname, data, inflated, sname)
         t_ver = time.time() - t
-        if blocked:
-            log(f"[{idx}/{total}] {mk_fail} {fname}：膨胀产物不过校验，不上传（{vnote}）")
-            log_failed(fname, f"膨胀产物不过校验：{vnote}", status="BLOCKED")
+        if source_bad:
+            log(f"[{idx}/{total}] {mk_fail} {fname}：源件不过校验，不上传也不建副本（{vnote}）")
+            log_failed(fname, f"膨胀跳过：源件不过校验 {vnote}", status="SOURCEBAD")
+            bump("skip_sourcebad")
             return
 
         # 原子认领：条件创建 X_sssss.pdf（只有成功者才允许覆盖 X.pdf）
@@ -2265,9 +2285,10 @@ def print_summary(apply: bool, secs: float):
         # 所以累计 ≈ 墙钟 × 并发数，不能当阶段耗时相加。这里补一行折算免得看汇总时误判。
         cum = sum(s[k] for k in ("t_dl", "t_inf", "t_ver", "t_pu_s", "t_pu_l"))
         emit(f"结果：处理 {s['processed']}，补做 {s['repaired']}，重做 {s['refix']}，失败 {s['fail']}，"
-             f"跳过 {s['skip_done'] + s['skip_big'] + s['skip_notpdf'] + s['claim_fail'] + s['skip_notrefix']}"
+             f"跳过 {s['skip_done'] + s['skip_big'] + s['skip_notpdf'] + s['claim_fail'] + s['skip_notrefix'] + s['skip_sourcebad']}"
              f"（已完成 {s['skip_done']}／他人认领 {s['claim_fail']}／超尺寸 {s['skip_big']}"
-             f"／非PDF {s['skip_notpdf']}／无备份不碰 {s['skip_notrefix']}）")
+             f"／非PDF {s['skip_notpdf']}／无备份不碰 {s['skip_notrefix']}"
+             f"／源件坏不碰 {s['skip_sourcebad']}）")
         emit(f"各步骤累计耗时：下载 {human_secs(s['t_dl'])}，膨胀 {human_secs(s['t_inf'])}，"
              f"上传前校验 {human_secs(s['t_ver'])}，"
              f"传原件(_sssss) {human_secs(s['t_pu_s'])}，传扩大 {human_secs(s['t_pu_l'])}")
@@ -2279,9 +2300,10 @@ def print_summary(apply: bool, secs: float):
             emit(f"上传前校验：查了 {s['verify_checked']} 组；源件打不开 {s['verify_source_bad']}，"
                  f"产物打不开 {s['verify_bad']}，拦下未上传 {s['verify_block']}，其余都能打开")
             if s["verify_block"]:
-                emit(f"注意：{s['verify_block']} 个产物没上传（桶里仍是原样，也没建 _sssss，重跑会重试）——"
-                     f"默认口径下拦的都是「产物比原件坏」（膨胀环节的问题），--verify-strict 还会多拦一批可疑件；"
-                     f"逐个文件看流水日志每行最后那列「校验：源件…/产物…」")
+                emit(f"注意：{s['verify_block']} 个没上传（桶里仍是原样，重跑会重试）——"
+                     f"其中源件坏的 {s['skip_sourcebad']} 个是膨胀救不了的：先 --rewrite 重建 xref，"
+                     f"或交回源头重取原件；其余是「产物比原件坏」（膨胀环节的问题），"
+                     f"--verify-strict 还会多拦一批可疑件。逐个文件看流水日志每行最后那列「校验：源件…/产物…」")
         emit(f"数据量：下载 {human_size(s['bytes_dl'])}，上传 {human_size(s['bytes_up'])}"
              f"（其中新增填充 {human_size(s['bytes_added'])}）")
         if _rewrite:
