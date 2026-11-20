@@ -729,13 +729,26 @@ def load_fitz():
         return None
 
 
+_XREF_HEAD_RE = re.compile(rb"\Axref\s")
+_OBJ_HEAD_RE = re.compile(rb"\A\d+\s+\d+\s+obj\b")
+_XREF_STREAM_RE = re.compile(rb"/Type\s*/XRef")
+
+
 def xref_target_ok(seg):
-    """Range 取回的那一段像不像 xref：表头 / N M obj / 含 /Type /XRef 的交叉引用流。"""
-    if seg.startswith(b"xref"):
+    """Range 取回的那一段像不像 xref：表头 / N M obj / 含 /Type /XRef 的交叉引用流。
+
+    这里必须先吃掉前导空白再判断。startxref 的偏移按 PDF 规范指到 `xref` 关键字，但现实中
+    生成器经常在它前面留 CRLF（福昕打印机就是这样：`\\r\\nxref\\r\\n4 9\\r\\n...`），我们按
+    字节精确取 512 字节，开头就是 `\\r\\n`。用 startswith(b"xref") 判会把这个完全合法的
+    xref 表判成「不像 xref」，进而把**已经膨胀成功、成品好好的**备份件全判成 XREF_FATAL
+    拒绝删除 —— 2026-11-20 那次 17 个件一个都没删掉就是这个原因。
+    只吃 \\r \\n \\t 空格，不吃任意字节：这样 `%inflate-begin` 之类的填充块仍然判不过。"""
+    seg = seg.lstrip(b"\r\n\t ")
+    if _XREF_HEAD_RE.match(seg):
         return True
-    if re.match(rb"\d+\s+\d+\s+obj\b", seg):
+    if _OBJ_HEAD_RE.match(seg):
         return True
-    return re.search(rb"/Type\s*/XRef", seg) is not None
+    return _XREF_STREAM_RE.search(seg) is not None
 
 
 def verify_tail(client, key, size, window):

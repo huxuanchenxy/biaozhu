@@ -994,6 +994,23 @@ _LOOSE_XREF_RE = re.compile(rb"startxref\s+(\d{1,20})(?!\d)")
 _LOOSE_XREF_WIN = 4096
 
 
+def _strip_tail_nul(data: bytes) -> bytes:
+    """裁掉文件尾部的连续 0x00 空字节（PDF 规范允许的尾部填充，不承载任何结构信息）。
+
+    为什么必须先裁：福昕高级PDF编辑器等生成器导出的（多为 /Linearized）文件会在正常
+    startxref+%%EOF 之后补一串 0x00，长度从几百到几 KB 不定。此时 data[-64:] / data[-4096:]
+    取到的全是零字节，严格档认不出、宽松档连 %%EOF 字样都扫不到 → _tail_startxref() 返回
+    None → 膨胀时纯追加、不补尾 → 真指针被推出阅读器回搜窗口，产出物报“找不到 startxref”。
+    2026-11-20 实测样本：SAH34-SG-01-015 短水室隔板 A Model (1).PDF（93,002 B，/L 声明
+    92,315，尾部正好 687 个 0x00），原件 is_repaired=false 完全健康，一旦按旧逻辑膨胀就会
+    变成 bad.pdf 那个形态（指针距尾 8 MB、is_repaired=true）。
+    只裁 0x00，不动任何其他字节；裁完若文件不再以 %PDF- 开头则原样返回，避免误伤。"""
+    core = data.rstrip(b"\x00")
+    if core and len(core) != len(data) and core[:5] == b"%PDF-":
+        return core
+    return data
+
+
 def _xref_target_ok(data: bytes, off: int) -> bool:
     """验真：off 指过去得确实像一张 xref（表头 xref / N M obj 交叉引用流 / 含 /Type /XRef）。
 
@@ -1016,7 +1033,10 @@ def _tail_startxref(data: bytes):
     （偏移不变，因为我们只追加不改写），文件结尾看上去就跟一次正常的增量更新一样。
     结尾不规整时先走宽松档验真补尾；连宽松档也认不出（真没有 startxref／带附件）才返回
     None，保持纯追加行为，不会注入错误偏移。
-    """
+
+    注意：入口先 _strip_tail_nul 裁掉尾部 0x00 填充，否则福昕那类「startxref+%%EOF 后面又
+    补了零字节」的文件会两头都认不出（见 _strip_tail_nul 注释）。"""
+    data = _strip_tail_nul(data)
     m = _TAIL_XREF_RE.search(data[-64:])
     if m:
         off = int(m.group(1))
@@ -1037,9 +1057,19 @@ def _tail_startxref(data: bytes):
 
 def inflate_bytes(data: bytes, target: int) -> tuple:
     """在原字节尾部追加合法填充，逼近 target（扣除填充结束标记与补尾 startxref 的长度，
-    让成品体积贴近 target）。返回 (新字节, 计划追加字节)。"""
+    让成品体积贴近 target）。返回 (新字节, 计划追加字节)；补不出安全尾部时返回 (None, 0)。
+
+    两处防御：
+      1) 入口先 _strip_tail_nul：福昕线性化件尾部那串 0x00 会让补尾逻辑认不出 %%EOF，
+         裁掉后原 startxref 就重新回到回搜窗口（原本就合法，裁剪不影响打开）。
+      2) 硬闸：只要要追加超过 1KB（= _TAIL_WIN 阅读器回搜窗口）却拿不到 startxref 补尾，
+         就判「必定把指针推出窗口」，直接返回 None 让上层按坏件拦下，不再产出一个看着
+         有 8MB、实则打不开、还必须靠内核修复才能读的废件（bad.pdf 就是这条漏掉的）。"""
+    data = _strip_tail_nul(data)
     tail = _tail_startxref(data) or b""
     add = max(0, target - len(data) - len(_PAD_FOOTER) - len(tail))
+    if add > _TAIL_WIN and not tail:
+        return None, 0
     bio = io.BytesIO()
     bio.write(data)
     write_padding(bio, add)
@@ -1254,6 +1284,9 @@ def _verify_tail(data: bytes) -> tuple:
         return _V_BAD, "EMPTY", "0 字节"
     if not is_pdf_bytes(data):
         return _V_BAD, "NOT_PDF", "开头没有 %PDF- 魔数"
+    # 与 _tail_startxref 同样先裁尾部 0x00：福昕那类「%%EOF 后又补零字节」的健康件，
+    # 不裁就会在窗口里扫不到 startxref 而被误判成 TAIL_NO_STARTXREF
+    data = _strip_tail_nul(data)
     hits = _TAIL_XREF_ANY_RE.findall(data[-_TAIL_WIN:])
     if not hits:
         return _V_BAD, "TAIL_NO_STARTXREF", "尾部 %d 字节窗口内找不到 startxref" % _TAIL_WIN
@@ -1291,9 +1324,13 @@ def verify_pair(fname: str, src: bytes, out: bytes, src_name: str) -> tuple:
     """
     if _verify_mode == "off":
         return False, "未校验", True
-    lv_src, cd_src, nt_src = verify_pdf(src)
+    # 源件基线同样先裁尾部 0x00 再判：判断口径必须与 precheck_source / inflate_bytes 一致，
+    # 否则同一份健康件会在 precheck 放行、到这里又被判坏（尾部 NUL 把 startxref 推出内核
+    # 回搜窗口，报 cannot find startxref）。产物是新造的字节、没有尾部填充，不用裁。
+    src_judged = _strip_tail_nul(src)
+    lv_src, cd_src, nt_src = verify_pdf(src_judged)
     lv_out, cd_out, nt_out = verify_pdf(out)
-    src_tail_bad = _tail_startxref(src) is None      # 源件尾部指针不可用（纯追加补不出结尾）
+    src_tail_bad = _tail_startxref(src_judged) is None   # 源件尾部指针不可用（纯追加补不出结尾）
     src_bad = lv_src == _V_BAD or src_tail_bad
     out_bad = lv_out == _V_BAD or (_verify_strict and lv_out == _V_SUSP)
     note = f"源件{_vshort(lv_src, cd_src, nt_src)}/产物{_vshort(lv_out, cd_out, nt_out)}"
@@ -1314,13 +1351,53 @@ def verify_pair(fname: str, src: bytes, out: bytes, src_name: str) -> tuple:
     return (src_bad or out_bad), note, not (src_bad or lv_out == _V_BAD)
 
 
+def precheck_source(data: bytes) -> tuple:
+    """膨胀**之前**先体检原件：打不开的件根本不进膨胀，直接跳过。
+
+    为什么要提前：verify_pair 是拿原件当基线判「我们有没有把它改坏」，它必须拿到产物才能比，
+    所以判定天然落在 inflate_bytes 之后。这带来两个实际代价——
+      1) 一份注定要跳过的坏件，白跑一遍 8~10MB 的填充（CPU、内存、时间都浪费）；
+      2) --verify off 时压根不走 verify_pair，坏件会被原样膨胀成 8MB 盖上原名，
+         正是 bad.pdf 那种形态（源件能不能开没人问，产物也没人验）。
+    判据与 verify_pair 里 src_bad 完全一致，两条证据任一成立即判坏：
+      a) 内核口径判坏（OPEN_FAIL / XREF_FATAL），未装内核时降级为尾部指针口径；
+      b) 尾部查不到可验真的 startxref —— 膨胀补不出结尾，产物必是废件。
+    返回 (能不能开, code, 一句人话原因)。
+    """
+    if not data:
+        return False, "EMPTY", "0 字节"
+    if not is_pdf_bytes(data):
+        return False, "NOT_PDF", "开头没有 %PDF- 魔数"
+    # 尾部零字节会让内核的回搜窗口失效（实测 687 个能开、5000 个就报 cannot find startxref）。
+    # 这类零字节只是规范允许的尾部填充、不承载结构，裁掉再判才不会把健康件误判成坏件。
+    # 关键：内核判定与尾部指针判定必须吃**同一份**字节。2026-11-20 的 SAH34-SG-18-461
+    # 密封板1.PDF 就是这么被误杀的——163,520 B 里尾部整整 1,009 个 NUL，
+    # 真 startxref 停在距尾 1,035 字节处（内核回搜窗口外 → 报 cannot find startxref），
+    # 裁掉 NUL 后距尾只剩 26 字节、完全健康。当时只在内核判坏后才拿裁过的字节复判，
+    # 而紧接着的「尾部指针」这条却还是拿未裁的 data 去查，_trim 只改了内核那一半，
+    # 于是 healthy 的文件在第二步被拦下（日志里写作 XREF_FATAL，其实两半各用了一把尺）。
+    # inflate_bytes 内部同样先裁 NUL，所以统一按裁剪后的字节判定，口径才与真实处理一致。
+    trimmed = _strip_tail_nul(data)
+    lv, cd, nt = verify_pdf(data)
+    if lv == _V_BAD and trimmed != data:
+        lv2, cd2, nt2 = verify_pdf(trimmed)
+        if lv2 != _V_BAD:
+            lv, cd, nt = lv2, cd2, nt2
+    if lv == _V_BAD:
+        return False, cd, nt
+    if _tail_startxref(trimmed) is None:
+        # 尾部没有能验真的 startxref：追加填充后补不出新结尾，真指针被推出回搜窗口 → 必坏
+        return False, "TAIL_NO_STARTXREF", "尾部找不到可验真的 startxref，膨胀后补不出结尾"
+    return True, cd, nt
+
+
 # ---------------- 单文件处理（含并发安全的分类与认领） ----------------
 
 _lock = threading.Lock()
 _stats = {
     "processed": 0, "repaired": 0, "refix": 0, "fail": 0,
     "skip_done": 0, "skip_big": 0, "skip_notpdf": 0, "claim_fail": 0,
-    "skip_notrefix": 0, "rewritten": 0, "skip_sourcebad": 0,
+    "skip_notrefix": 0, "rewritten": 0, "skip_sourcebad": 0, "skip_notail": 0,
     "plan_new": 0, "plan_repair": 0, "plan_refix": 0,
     "verify_checked": 0, "verify_bad": 0,
     "verify_source_bad": 0, "verify_block": 0,
@@ -1598,6 +1675,14 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
             if target is None:
                 bump("skip_big")
                 return
+            # 膨胀前体检（同 new 路径）：sidecar 里的原件若打不开，重做只会再产一份废件
+            ok, pcode, pnote = precheck_source(data)
+            if not ok:
+                log(f"[{idx}/{total}] {mk_fail} {fname}：{src_name} 原件打不开（{pcode}：{pnote}），"
+                    f"不{verb}、不覆盖 {fname}")
+                log_failed(fname, f"{verb}跳过：原件打不开 {pcode} {pnote}", status="SOURCEBAD")
+                bump("skip_sourcebad")
+                return
             # --rewrite：只换「拿去膨胀的那份字节」。data 始终是原始件，因为校验基线、
             # 下载量统计、_sssss 都靠它，不能被重写结果污染。
             core = data
@@ -1614,6 +1699,14 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
             t = time.time()
             inflated, _ = inflate_bytes(core, target)
             t_inf = time.time() - t
+            # 补不出安全尾部（填充会超过阅读器回搜窗口却没有 startxref 可补）：宁可不动，
+            # 也不产出一个看着有 8MB、实则打不开、要内核修复才能读的废件。
+            if inflated is None:
+                log(f"[{idx}/{total}] {mk_fail} {fname}：{verb}不覆盖 {fname}，"
+                    f"原件尾部没有可用的 startxref（填充后会推出阅读器回搜窗口）")
+                log_failed(fname, f"{verb}跳过：无可补 startxref，填充必坏", status="NO_TAIL")
+                bump("skip_notail")
+                return
             # 上传前校验：拿 sidecar 里的原件当基线，只有「原件好好的、我们做的产物坏了」才拦
             t = time.time()
             source_bad, vnote, vclean = verify_pair(fname, data, inflated, src_name)
@@ -1663,6 +1756,14 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
             bump("skip_big")
             log(f"[{idx}/{total}] – {fname}：下载后 {human_size(len(data))} 超过 {human_size(_BIG)}，规则外跳过")
             return
+        # 膨胀前体检：原件打不开就不碰。坏件原样放大只会把一份 8MB 的废件盖上原名，
+        # 且这一步不依赖 verify_pair（--verify off 时同样生效）
+        ok, pcode, pnote = precheck_source(data)
+        if not ok:
+            log(f"[{idx}/{total}] {mk_fail} {fname}：原件打不开（{pcode}：{pnote}），不膨胀、不上传、不建副本")
+            log_failed(fname, f"膨胀跳过：原件打不开 {pcode} {pnote}", status="SOURCEBAD")
+            bump("skip_sourcebad")
+            return
 
         t = time.time()
         # --rewrite：同上，只换拿去膨胀的字节，传副本用的 data 保持原始件不动
@@ -1679,6 +1780,13 @@ def process_one(client: Minio, key: str, idx: int, total: int, apply: bool,
                 log(f"[{idx}/{total}] ○ {fname}：{rnote}")
         inflated, _ = inflate_bytes(core, target)
         t_inf = time.time() - t
+        # 同上：补不出安全尾部就整轮放弃，连 _sssss 副本也不建（不留下“已完成”假标记）
+        if inflated is None:
+            log(f"[{idx}/{total}] {mk_fail} {fname}：原件尾部没有可用的 startxref，"
+                f"填充后必坏，不上传也不建副本")
+            log_failed(fname, "膨胀跳过：无可补 startxref，填充必坏", status="NO_TAIL")
+            bump("skip_notail")
+            return
         # 上传前校验：放在「原子认领」之前——拦下的时候连 _sssss 也不建，下次重跑仍会重试，
         # 不会留下一个“已完成”的假标记让后续轮次跳过这个坏产物
         t = time.time()
@@ -1991,6 +2099,21 @@ def head_probe(client: Minio, key: str):
         return False, 0, str(e)
 
 
+# 文档后缀的大小写变体：桶里既有 X.pdf 也有 X.PDF（福昕等打印机常导出大写），
+# 名单匹配必须两种都认，否则 --files "X.PDF" 永远探不到（对象名本身区分大小写）。
+_PDF_EXTS = (".pdf", ".PDF")
+
+
+def _stem_keys(prefix: str, stem: str) -> list:
+    """一个主干名 → 依次尝试的候选键（大小写变体，去重，保持顺序）。"""
+    out = []
+    for ext in _PDF_EXTS:
+        k = f"{prefix}/{stem}{ext}"
+        if k not in out:
+            out.append(k)
+    return out
+
+
 def lookup_stem(client: Minio, prefix: str, stem: str, refix_only: bool = False):
     """按「原件名 X」定位并判定该怎么处理，返回 (item 或 None, 说明)。
        item = (key, kind, size, artifact)，与 collect_pending 的元素同构：
@@ -1999,12 +2122,23 @@ def lookup_stem(client: Minio, prefix: str, stem: str, refix_only: bool = False)
          只有历史后缀 sidecar → refix，并显式指定从那个 sidecar 取原件
            （名单是人手写的，不存在「误把真实文档当旧 sidecar」的风险，所以不需 --refix-legacy）
          只有 X.pdf 且小于上限 → new（按新规则处理；refix_only=True 时不碰）
-         只有 X.pdf 且已超上限又没备份 → 拒绝重做（手上没原件，重做只会把膨胀版再膨一次）"""
-    key = f"{prefix}/{stem}.pdf"
+         只有 X.pdf 且已超上限又没备份 → 拒绝重做（手上没原件，重做只会把膨胀版再膨一次）
+    后缀大小写都试（.pdf / .PDF），sidecar 沿用主件实际命中的那个扩展名，保证与主件同风格。"""
+    # 防御：调用方正常会先过 entry_candidates 剥掉扩展名；万一直接传了带 .pdf/.PDF 的名字，
+    # 这里再剥一次，避免拼出 X.PDF.pdf 这种探不到的名字（提示语也不会变得莫名其妙）。
+    if stem.lower().endswith(".pdf"):
+        stem = stem[:-4]
+    key, ok_t, size_t = None, False, 0
+    for cand in _stem_keys(prefix, stem):
+        ok, sz, err = head_probe(client, cand)
+        if err:
+            return None, f"探测 {cand} 失败：{err}"
+        if ok:
+            key, ok_t, size_t = cand, True, sz
+            break
+    # 主件两种后缀都没有时，key 先按小写规范形式占位（只可能剩 sidecar 可救）
+    key = key or f"{prefix}/{stem}.pdf"
     skey = s_key_of(key)
-    ok_t, size_t, err_t = head_probe(client, key)
-    if err_t:
-        return None, f"探测 {stem}.pdf 失败：{err_t}"
     ok_s, _, err_s = head_probe(client, skey)
     if err_s:
         return None, f"探测 {stem}_sssss.pdf 失败：{err_s}"
@@ -2285,10 +2419,10 @@ def print_summary(apply: bool, secs: float):
         # 所以累计 ≈ 墙钟 × 并发数，不能当阶段耗时相加。这里补一行折算免得看汇总时误判。
         cum = sum(s[k] for k in ("t_dl", "t_inf", "t_ver", "t_pu_s", "t_pu_l"))
         emit(f"结果：处理 {s['processed']}，补做 {s['repaired']}，重做 {s['refix']}，失败 {s['fail']}，"
-             f"跳过 {s['skip_done'] + s['skip_big'] + s['skip_notpdf'] + s['claim_fail'] + s['skip_notrefix'] + s['skip_sourcebad']}"
+             f"跳过 {s['skip_done'] + s['skip_big'] + s['skip_notpdf'] + s['claim_fail'] + s['skip_notrefix'] + s['skip_sourcebad'] + s['skip_notail']}"
              f"（已完成 {s['skip_done']}／他人认领 {s['claim_fail']}／超尺寸 {s['skip_big']}"
              f"／非PDF {s['skip_notpdf']}／无备份不碰 {s['skip_notrefix']}"
-             f"／源件坏不碰 {s['skip_sourcebad']}）")
+             f"／源件坏不碰 {s['skip_sourcebad']}／无尾可补 {s['skip_notail']}）")
         emit(f"各步骤累计耗时：下载 {human_secs(s['t_dl'])}，膨胀 {human_secs(s['t_inf'])}，"
              f"上传前校验 {human_secs(s['t_ver'])}，"
              f"传原件(_sssss) {human_secs(s['t_pu_s'])}，传扩大 {human_secs(s['t_pu_l'])}")
