@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
@@ -12,6 +12,8 @@ function copyRuntimeFiles(outDir: string) {
   return {
     name: 'copy-runtime-files',
     closeBundle() {
+      // 某些 Vite 版本在 closeBundle 时尚未创建 outDir，先确保目录存在再拷运行时文件
+      mkdirSync(fileURLToPath(new URL(`./${outDir}/`, import.meta.url)), { recursive: true })
       for (const file of ['server.mjs', '.env.production']) {
         const src = fileURLToPath(new URL(`./${file}`, import.meta.url))
         const dest = fileURLToPath(new URL(`./${outDir}/${file}`, import.meta.url))
@@ -77,6 +79,13 @@ export default defineConfig(({ mode }) => {
       proxy: {
         // CAD 标注页列目录接口：开发把 /cad-api 转发到本地签名服务 server.mjs（同 MinIO 那一跳）
         '/cad-api': {
+          target: env.VITE_MINIO_SIGNER || 'http://127.0.0.1:3345',
+          changeOrigin: true,
+          secure: false,
+        },
+        // 大文件上传：预签名接口 + 透传代理 -> 本地 server.mjs（密钥只在服务端，MinIO 无需配 CORS）
+        // 返回的是同源相对 URL，浏览器不会直连 MinIO；body 由 Vite 流式代理，支持 2G+ 分片
+        [env.VITE_UPLOAD_API || '/upload-api']: {
           target: env.VITE_MINIO_SIGNER || 'http://127.0.0.1:3345',
           changeOrigin: true,
           secure: false,

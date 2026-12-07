@@ -32,6 +32,13 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '关于' },
   },
   {
+    /** 大文件上传（分片直传 MinIO）：独立工具页，守卫放行 */
+    path: '/upload',
+    name: 'LargeFileUpload',
+    component: () => import('@/views/LargeFileUploadView.vue'),
+    meta: { title: '大文件上传' },
+  },
+  {
     path: '/markdown',
     name: 'MarkdownAnnotator',
     component: () => import('@/views/MarkdownAnnotatorView.vue'),
@@ -91,8 +98,8 @@ const router = createRouter({
  * 注：hash 路由下服务端无法区分深链与根目录（都是 GET /），故只能在路由层拦截。
  */
 router.beforeEach((to) => {
-  // 401 页自身放行，避免死循环
-  if (to.name === 'Unauthorized') return true
+  // 401 页自身放行，避免死循环；上传工具页为独立入口，一并放行
+  if (to.name === 'Unauthorized' || to.name === 'LargeFileUpload') return true
   // :key(.*) 可能为空串（裸 /cad、/markdown），此时视为未授权
   const raw = to.params.key
   const key = Array.isArray(raw) ? raw.join('/') : raw ?? ''

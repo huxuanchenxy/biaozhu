@@ -31,6 +31,12 @@ interface ImportMetaEnv {
   readonly VITE_MINIO_BUCKET: string
   /** 开发环境 MinIO 签名服务地址（本地 server.mjs），Vite 把 /<bucket>/... 代理到它 */
   readonly VITE_MINIO_SIGNER: string
+  /** 大文件上传网关前缀（预签名接口 + 透传代理），如 /upload-api */
+  readonly VITE_UPLOAD_API: string
+  /** 上传对象 key 的默认目录前缀，如 uploads */
+  readonly VITE_UPLOAD_PREFIX: string
+  /** 分片大小（MiB），S3/MinIO 要求 >= 5MiB */
+  readonly VITE_UPLOAD_CHUNK_SIZE_MB: string
   /** 开发代理目标地址 */
   readonly VITE_PROXY_TARGET: string
   /** 后端文件接口直连基址（含 /api，不走 Vite/server.mjs 代理）：下载/上传都用它，如 http://host:8080/api */

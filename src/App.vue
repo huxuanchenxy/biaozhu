@@ -8,6 +8,7 @@ const appTitle = import.meta.env.VITE_APP_TITLE
 const menus = [
   { path: '/home', title: '首页' },
   { path: '/about', title: '关于' },
+  { path: '/upload', title: '大文件上传' },
 ]
 
 const route = useRoute()

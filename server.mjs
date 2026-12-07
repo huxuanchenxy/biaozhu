@@ -58,6 +58,10 @@ const MINIO_SECRET_KEY =
   process.env.MINIO_SECRET_KEY || fileEnv.MINIO_SECRET_KEY || fileEnv.VITE_MINIO_SECRET_KEY || ''
 const BUCKET =
   process.env.MINIO_BUCKET || fileEnv.MINIO_BUCKET || fileEnv.VITE_MINIO_BUCKET || 'drivdernet_abc'
+// 大文件上传：前端调用/api前缀（生成预签名 URL + 透传代理），预签名 URL 有效期（秒）
+// 走本地代理而非 MinIO 直连，浏览器同源请求即可，MinIO 侧无需配置 CORS
+const UPLOAD_API = process.env.VITE_UPLOAD_API || fileEnv.VITE_UPLOAD_API || '/upload-api'
+const PRESIGN_EXPIRES = Number(process.env.UPLOAD_PRESIGN_EXPIRES || fileEnv.UPLOAD_PRESIGN_EXPIRES || 3600)
 // 后端服务地址（生产把 /api/... 反代到它，保存 json 用）：环境变量 > .env > 默认
 const API_TARGET =
   process.env.API_TARGET || fileEnv.API_TARGET || fileEnv.VITE_PROXY_TARGET || 'http://10.89.34.77:8080'
@@ -160,6 +164,64 @@ function buildAuth({ host, pathname, canonicalQuery, now }) {
     amzDate,
   }
 }
+
+/* ---------------- SigV4 预签名（浏览器分片上传：Uppy signRequest 用） ---------------- */
+/**
+ * 为一次 S3 操作生成预签名 URL，指向本地透传代理（同源），而非 MinIO 直连。
+ * 密钥只在服务端；签名时 host 用 MinIO，代理转发时保留该 host 即可通过校验，
+ * 浏览器无需直连 MinIO，故 MinIO 侧无需配置 CORS。
+ *
+ * Uppy @uppy/aws-s3 的 signRequest 会为 6 种操作调用本函数：
+ *   PUT{key}                     -> PutObject
+ *   POST{key}                    -> CreateMultipartUpload（query: uploads）
+ *   PUT{key,uploadId,partNumber} -> UploadPart
+ *   GET{key,uploadId}            -> ListParts
+ *   POST{key,uploadId}           -> CompleteMultipartUpload
+ *   DELETE{key,uploadId}         -> AbortMultipartUpload
+ */
+function presignS3Operation({ method, key, uploadId, partNumber }) {
+  if (!MINIO_ACCESS_KEY || !MINIO_SECRET_KEY) {
+    throw new Error('server.mjs 未配置 MinIO 密钥（MINIO_ACCESS_KEY / MINIO_SECRET_KEY）')
+  }
+  const objectKey = String(key || '').replace(/^\/+/, '')
+  if (!objectKey) throw new Error('对象 key 为空')
+  const pathname = strictEncodePath(`/${BUCKET}/${objectKey}`)
+  const target = new URL(MINIO_ENDPOINT)
+  const host = target.host
+
+  const amzDate = amzDateOf(new Date())
+  const dateStamp = amzDate.slice(0, 8)
+  const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`
+  const params = new URLSearchParams()
+  params.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256')
+  params.set('X-Amz-Credential', `${MINIO_ACCESS_KEY}/${scope}`)
+  params.set('X-Amz-Date', amzDate)
+  params.set('X-Amz-Expires', String(PRESIGN_EXPIRES))
+  params.set('X-Amz-SignedHeaders', 'host')
+  if (method === 'POST' && !uploadId) params.set('uploads', '')
+  if (uploadId) params.set('uploadId', String(uploadId))
+  if (partNumber !== undefined && partNumber !== null) params.set('partNumber', String(partNumber))
+
+  // 只签 host；payload 用 UNSIGNED-PAYLOAD（S3/MinIO 对预签名 URL 的标准做法）
+  const canonicalRequest = [
+    method,
+    pathname,
+    canonicalQueryOf(params),
+    `host:${host}\n`,
+    'host',
+    'UNSIGNED-PAYLOAD',
+  ].join('\n')
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256hex(canonicalRequest)].join('\n')
+  const kDate = hmac(`AWS4${MINIO_SECRET_KEY}`, dateStamp)
+  const kRegion = hmac(kDate, REGION)
+  const kService = hmac(kRegion, SERVICE)
+  const kSigning = hmac(kService, 'aws4_request')
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex')
+  params.set('X-Amz-Signature', signature)
+
+  return `${UPLOAD_API}/s3${pathname}?${canonicalQueryOf(params)}`
+}
+
 /** 以服务端时钟（+offsetMs 校正）签名并向 MinIO 发起 GET，返回上游响应 */
 function signedGet(pathname, offsetMs, query = '') {
   return new Promise((resolve, reject) => {
@@ -244,6 +306,77 @@ async function proxyToMinio(req, res) {
     return
   }
   pipeUpstream(upstream, res)
+}
+
+/* ---------------- 大文件上传：预签名接口 + 透传代理 ---------------- */
+/** POST /upload-api/presign：接收 Uppy signRequest 的操作描述，返回预签名 URL */
+async function handlePresign(req, res) {
+  try {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    let body = {}
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+    } catch {
+      sendJson(res, 400, { error: '请求体必须是合法 JSON' })
+      return
+    }
+    const { method, key, uploadId, partNumber } = body
+    if (!['PUT', 'POST', 'GET', 'DELETE'].includes(method)) {
+      sendJson(res, 400, { error: `不支持的签名方法：${method}` })
+      return
+    }
+    const url = presignS3Operation({ method, key, uploadId, partNumber })
+    // Uppy 期望 { url }；不返回 headers（只签了 host，避免浏览器无法设置自定义头）
+    sendJson(res, 200, { url })
+  } catch (e) {
+    sendJson(res, 500, { error: `生成预签名 URL 失败：${e.message}` })
+  }
+}
+
+/**
+ * 把 /<upload-api>/s3/<bucket>/<key>?<预签名参数> 透传到 MinIO。
+ * URL 已含 X-Amz-Signature，服务端不重新签名；只需把 host 头改回 MinIO host，
+ * 使 MinIO 校验签名时看到的 host 与签名时一致。body 用 pipe 流式转发，支持 2G+ 文件。
+ */
+function proxyPresignedToMinio(req, res, urlPath) {
+  const s3Path = urlPath.slice(`${UPLOAD_API}/s3`.length) || '/'
+  const qIndex = (req.url || '').indexOf('?')
+  const query = qIndex >= 0 ? req.url.slice(qIndex) : ''
+  const target = new URL(MINIO_ENDPOINT)
+  const headers = { host: target.host }
+  // 预签名只签了 host，其余头不参与签名；只透传与 body 相关的头
+  for (const name of ['content-type', 'content-length']) {
+    if (req.headers[name]) headers[name] = req.headers[name]
+  }
+  const upstreamReq = http.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || (target.protocol === 'https:' ? 443 : 80),
+      method: req.method,
+      path: `${s3Path}${query}`,
+      headers,
+    },
+    (upstream) => {
+      // 保留 MinIO 原始响应（CompleteMultipart/ListParts 依赖 XML 响应体）
+      res.writeHead(upstream.statusCode || 502, {
+        ...upstream.headers,
+        'Access-Control-Allow-Origin': '*',
+      })
+      upstream.pipe(res)
+    },
+  )
+  upstreamReq.on('error', (e) => {
+    if (!res.headersSent) {
+      res.writeHead(502, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      })
+    }
+    res.end(JSON.stringify({ error: `MinIO 上传代理失败：${e.message}` }))
+  })
+  req.pipe(upstreamReq)
 }
 
 /* ---------------- CAD 标注：列目录接口 ---------------- */
@@ -395,6 +528,36 @@ function sendStatic(res, urlPath) {
 
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0]
+  // 大文件上传：预签名 URL + 预签名请求透传（浏览器同源，密钥不进前端）
+  if (urlPath === `${UPLOAD_API}/presign`) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'POST,OPTIONS',
+        'Access-Control-Allow-Headers': '*',
+      })
+      res.end()
+      return
+    }
+    if (req.method === 'POST') {
+      handlePresign(req, res)
+      return
+    }
+  }
+  if (urlPath.startsWith(`${UPLOAD_API}/s3/`)) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'PUT,POST,GET,DELETE,OPTIONS',
+        'Access-Control-Allow-Headers': '*',
+        'Access-Control-Max-Age': '86400',
+      })
+      res.end()
+      return
+    }
+    proxyPresignedToMinio(req, res, urlPath)
+    return
+  }
   // CAD 标注页的列目录接口（服务端签名，前端不接触密钥）
   if (urlPath === '/cad-api/list' && req.method === 'GET') {
     handleList(req, res, new URL(req.url, 'http://localhost')).catch((e) =>
@@ -430,5 +593,6 @@ server.listen(PORT, HOST, () => {
   console.log(`[server] 界面主题 APP_THEME: ${APP_THEME}（改 dist/.env.production 后重启即切换，无需 build）`)
   console.log(`[server] 代理 /${BUCKET}/* -> ${MINIO_ENDPOINT}（服务端 SigV4 签名，时钟自动校正）`)
   console.log(`[server] 列目录 /cad-api/list?prefix=... -> ${MINIO_ENDPOINT}（ListObjectsV2）`)
+  console.log(`[server] 大文件上传 ${UPLOAD_API}/presign 预签名 + ${UPLOAD_API}/s3/* 透传（分片直传，密钥不进前端）`)
   console.log(`[server] 代理 /api/* -> ${API_TARGET}（普通反代，保存 json）`)
 })
