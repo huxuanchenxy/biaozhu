@@ -146,12 +146,12 @@ function canonicalQueryOf(params) {
     .join('&')
 }
 /** 计算 SigV4 Authorization 头 */
-function buildAuth({ host, pathname, canonicalQuery, now }) {
+function buildAuth({ host, pathname, canonicalQuery, now, method = 'GET' }) {
   const amzDate = amzDateOf(now)
   const dateStamp = amzDate.slice(0, 8)
   const canonicalHeaders = `host:${host}\nx-amz-content-sha256:${EMPTY_SHA256}\nx-amz-date:${amzDate}\n`
   const signedHeaders = 'host;x-amz-content-sha256;x-amz-date'
-  const canonicalRequest = ['GET', pathname, canonicalQuery, canonicalHeaders, signedHeaders, EMPTY_SHA256].join('\n')
+  const canonicalRequest = [method, pathname, canonicalQuery, canonicalHeaders, signedHeaders, EMPTY_SHA256].join('\n')
   const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256hex(canonicalRequest)].join('\n')
   const kDate = hmac(`AWS4${MINIO_SECRET_KEY}`, dateStamp)
@@ -222,8 +222,8 @@ function presignS3Operation({ method, key, uploadId, partNumber }) {
   return `${UPLOAD_API}/s3${pathname}?${canonicalQueryOf(params)}`
 }
 
-/** 以服务端时钟（+offsetMs 校正）签名并向 MinIO 发起 GET，返回上游响应 */
-function signedGet(pathname, offsetMs, query = '') {
+/** 以服务端时钟（+offsetMs 校正）签名并向 MinIO 发起请求，返回上游响应 */
+function signedRequest(method, pathname, offsetMs, query = '') {
   return new Promise((resolve, reject) => {
     const target = new URL(MINIO_ENDPOINT)
     const host = target.host
@@ -232,13 +232,14 @@ function signedGet(pathname, offsetMs, query = '') {
       pathname,
       canonicalQuery: query.startsWith('?') ? query.slice(1) : query,
       now: new Date(Date.now() + offsetMs),
+      method,
     })
     const req = http.request(
       {
         protocol: target.protocol,
         hostname: target.hostname,
         port: target.port || (target.protocol === 'https:' ? 443 : 80),
-        method: 'GET',
+        method,
         path: query ? `${pathname}${query}` : pathname,
         headers: {
           host,
@@ -252,6 +253,10 @@ function signedGet(pathname, offsetMs, query = '') {
     req.on('error', reject)
     req.end()
   })
+}
+/** 签名的 GET（列目录、ListParts 等） */
+function signedGet(pathname, offsetMs, query = '') {
+  return signedRequest('GET', pathname, offsetMs, query)
 }
 function readBody(res) {
   return new Promise((resolve) => {
@@ -450,6 +455,164 @@ async function handleList(req, res, url) {
   sendJson(res, 200, { objects })
 }
 
+/* ---------------- 查询未完成的分片上传（临时文件） ---------------- */
+/**
+ * 对象浏览器（ListObjectsV2）只能列已完成的对象，看不到上传到一半的临时分片。
+ * 必须用 ListMultipartUploads（GET /?uploads）才能列出来，再用 ListParts 统计每个会话已传了多少。
+ */
+function parseIncompleteXml(xml) {
+  const uploads = []
+  for (const m of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
+    const block = m[1]
+    const pick = (tag) => block.match(new RegExp(`<${tag}>([^<]*)<\/${tag}>`))?.[1] || ''
+    let key = pick('Key')
+    try {
+      key = decodeURIComponent(key)
+    } catch {
+      /* 保持原样 */
+    }
+    uploads.push({ key, uploadId: pick('UploadId'), initiated: pick('Initiated') })
+  }
+  const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml)
+  const nextKey = xml.match(/<NextKeyMarker>([^<]*)<\/NextKeyMarker>/)?.[1] || ''
+  const nextId = xml.match(/<NextUploadIdMarker>([^<]*)<\/NextUploadIdMarker>/)?.[1] || ''
+  return { uploads, truncated, nextKey, nextId }
+}
+
+/** 统计某个 uploadId 已传的分片数与总字节数（ListParts，默认最多 1000 片） */
+async function partsSummary(objectKey, uploadId) {
+  const pathname = strictEncodePath(`/${BUCKET}/${objectKey}`)
+  const params = new URLSearchParams({ uploadId, 'encoding-type': 'url' })
+  const query = `?${canonicalQueryOf(params)}`
+  const upstream = await signedGet(pathname, 0, query)
+  const xml = (await readBody(upstream)).toString('utf8')
+  if (upstream.statusCode !== 200) return { parts: null, bytes: null, error: `HTTP ${upstream.statusCode}` }
+  const sizes = [...xml.matchAll(/<Size>(\d+)<\/Size>/g)].map((m) => Number(m[1]))
+  return { parts: sizes.length, bytes: sizes.reduce((a, b) => a + b, 0) }
+}
+
+/**
+ * GET /upload-api/incomplete?prefix=<桶内前缀>：列出未完成的上传及其已传大小。
+ * 返回 { bucket, count, uploads: [{ key, uploadId, initiated, parts, bytes, mb }] }
+ */
+async function handleIncomplete(req, res, url) {
+  let prefix = url.searchParams.get('prefix') || ''
+  if (prefix === BUCKET) prefix = ''
+  else if (prefix.startsWith(`${BUCKET}/`)) prefix = prefix.slice(BUCKET.length + 1)
+  if (!MINIO_ACCESS_KEY || !MINIO_SECRET_KEY) {
+    sendJson(res, 500, { error: 'server.mjs 未配置 MinIO 密钥（MINIO_ACCESS_KEY / MINIO_SECRET_KEY）' })
+    return
+  }
+  const pathname = strictEncodePath(`/${BUCKET}`)
+  const uploads = []
+  let keyMarker = ''
+  let uploadIdMarker = ''
+  for (let page = 0; page < 20; page += 1) {
+    const params = new URLSearchParams({ 'encoding-type': 'url', 'max-uploads': '1000', prefix })
+    params.set('uploads', '')
+    if (keyMarker) params.set('key-marker', keyMarker)
+    if (uploadIdMarker) params.set('upload-id-marker', uploadIdMarker)
+    const query = `?${canonicalQueryOf(params)}`
+    let upstream
+    try {
+      upstream = await signedGet(pathname, 0, query)
+    } catch (e) {
+      sendJson(res, 502, { error: `MinIO 连接失败：${e.message}` })
+      return
+    }
+    const xml = (await readBody(upstream)).toString('utf8')
+    if (upstream.statusCode !== 200) {
+      sendJson(res, 502, { error: `列未完成上传失败 HTTP ${upstream.statusCode}`, detail: xml.slice(0, 800) })
+      return
+    }
+    const parsed = parseIncompleteXml(xml)
+    for (const u of parsed.uploads) {
+      let summary = { parts: null, bytes: null }
+      try {
+        summary = await partsSummary(u.key, u.uploadId)
+      } catch (e) {
+        summary.error = e.message
+      }
+      uploads.push({
+        ...u,
+        ...summary,
+        mb: summary.bytes == null ? null : Math.round((summary.bytes / 1048576) * 100) / 100,
+      })
+    }
+    if (!parsed.truncated || (!parsed.nextKey && !parsed.nextId)) break
+    keyMarker = parsed.nextKey
+    uploadIdMarker = parsed.nextId
+  }
+  sendJson(res, 200, { bucket: BUCKET, count: uploads.length, uploads })
+}
+
+/**
+ * POST /upload-api/incomplete/abort：按 key + uploadId 精确中止分片上传。
+ * 只接受明确传入的会话，不做前缀/模糊匹配，避免误删他人正在上传的任务。
+ * body: { uploads: [{ key, uploadId }] } 或 { key, uploadId }
+ */
+async function handleAbortIncomplete(req, res) {
+  try {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    let body = {}
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+    } catch {
+      sendJson(res, 400, { error: '请求体必须是合法 JSON' })
+      return
+    }
+    const list = Array.isArray(body.uploads)
+      ? body.uploads
+      : body.key && body.uploadId ? [{ key: body.key, uploadId: body.uploadId }] : []
+    if (!list.length) {
+      sendJson(res, 400, { error: '缺少 uploads 数组或 key + uploadId' })
+      return
+    }
+    if (list.length > 100) {
+      sendJson(res, 400, { error: '单次最多清理 100 个上传会话' })
+      return
+    }
+    if (!MINIO_ACCESS_KEY || !MINIO_SECRET_KEY) {
+      sendJson(res, 500, { error: 'server.mjs 未配置 MinIO 密钥（MINIO_ACCESS_KEY / MINIO_SECRET_KEY）' })
+      return
+    }
+    console.log(`[abort] 收到清理请求，会话数=${list.length}`)
+    const results = []
+    for (const item of list) {
+      const key = String(item?.key || '').replace(/^\/+/, '')
+      const uploadId = String(item?.uploadId || '')
+      const entry = { key, uploadId, ok: false }
+      console.log(`[abort] 开始 DELETE ${key} | ${uploadId}`)
+      if (!key || !uploadId) {
+        entry.error = 'key 或 uploadId 为空'
+        results.push(entry)
+        continue
+      }
+      try {
+        const pathname = strictEncodePath(`/${BUCKET}/${key}`)
+        const params = new URLSearchParams({ uploadId })
+        const upstream = await signedRequest('DELETE', pathname, 0, `?${canonicalQueryOf(params)}`)
+        const text = (await readBody(upstream)).toString('utf8')
+        entry.status = upstream.statusCode
+        entry.ok = upstream.statusCode === 204
+        console.log(`[abort] MinIO 响应 ${key} -> HTTP ${entry.status}`)
+        if (!entry.ok) entry.error = text.slice(0, 300)
+      } catch (e) {
+        entry.error = e.message
+      }
+      results.push(entry)
+    }
+    sendJson(res, 200, {
+      total: results.length,
+      succeeded: results.filter((r) => r.ok).length,
+      results,
+    })
+  } catch (e) {
+    sendJson(res, 500, { error: `中止上传失败：${e.message}` })
+  }
+}
+
 /** 普通反向代理：把 /api/... 透传到后端（保存 json 的 uploadOverwrite 走这里），不改路径 */
 function proxyToApi(req, res) {
   const target = new URL(API_TARGET)
@@ -544,6 +707,18 @@ const server = http.createServer((req, res) => {
       return
     }
   }
+  // 查询上传到一半的临时分片（对象浏览器看不到，必须走 ListMultipartUploads）
+  if (urlPath === `${UPLOAD_API}/incomplete` && req.method === 'GET') {
+    handleIncomplete(req, res, new URL(req.url, 'http://localhost')).catch((e) =>
+      sendJson(res, 500, { error: `查询未完成上传失败：${e.message}` }),
+    )
+    return
+  }
+  // 精确中止指定分片上传（按 key + uploadId，不做模糊匹配）
+  if (urlPath === `${UPLOAD_API}/incomplete/abort` && req.method === 'POST') {
+    handleAbortIncomplete(req, res)
+    return
+  }
   if (urlPath.startsWith(`${UPLOAD_API}/s3/`)) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -582,6 +757,9 @@ const server = http.createServer((req, res) => {
   }
   if (isMinioRoute) {
     proxyToMinio(req, res)
+  } else if (urlPath === UPLOAD_API || urlPath.startsWith(`${UPLOAD_API}/`)) {
+    // 未知上传接口不回退到 index.html，否则前端 res.json() 会拿到 HTML 报语法错
+    sendJson(res, 404, { error: `未知上传接口：${urlPath}（请确认 server.mjs 已重启）` })
   } else {
     sendStatic(res, urlPath)
   }
@@ -594,5 +772,7 @@ server.listen(PORT, HOST, () => {
   console.log(`[server] 代理 /${BUCKET}/* -> ${MINIO_ENDPOINT}（服务端 SigV4 签名，时钟自动校正）`)
   console.log(`[server] 列目录 /cad-api/list?prefix=... -> ${MINIO_ENDPOINT}（ListObjectsV2）`)
   console.log(`[server] 大文件上传 ${UPLOAD_API}/presign 预签名 + ${UPLOAD_API}/s3/* 透传（分片直传，密钥不进前端）`)
+  console.log(`[server] 查临时分片 ${UPLOAD_API}/incomplete?prefix=... -> ${MINIO_ENDPOINT}（ListMultipartUploads）`)
+  console.log(`[server] 清理临时分片 POST ${UPLOAD_API}/incomplete/abort（按 key + uploadId 精确中止）`)
   console.log(`[server] 代理 /api/* -> ${API_TARGET}（普通反代，保存 json）`)
 })
