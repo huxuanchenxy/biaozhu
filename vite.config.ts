@@ -83,13 +83,6 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           secure: false,
         },
-        // 大文件上传：预签名接口 + 透传代理 -> 本地 server.mjs（密钥只在服务端，MinIO 无需配 CORS）
-        // 返回的是同源相对 URL，浏览器不会直连 MinIO；body 由 Vite 流式代理，支持 2G+ 分片
-        [env.VITE_UPLOAD_API || '/upload-api']: {
-          target: env.VITE_MINIO_SIGNER || 'http://127.0.0.1:3345',
-          changeOrigin: true,
-          secure: false,
-        },
         [env.VITE_APP_BASE_API || '/api']: {
           target: env.VITE_PROXY_TARGET,
           changeOrigin: true,

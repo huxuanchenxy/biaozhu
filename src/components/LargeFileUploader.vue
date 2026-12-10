@@ -7,9 +7,11 @@
  *   - AwsS3 的 signRequest 模式：浏览器把每个分片直接 PUT 到 MinIO 兼容接口，
  *     签名由本地 server.mjs 提供，密钥始终留在服务端（.env 的 MINIO_* 不带 VITE_ 前缀）
  *
- * 链路：浏览器 -> 同源 /upload-api/presign（拿预签名 URL）
- *            -> 同源 /upload-api/s3/<bucket>/<key>?签名（server.mjs 流式透传到 MinIO）
- * 因此 MinIO 侧无需配置 CORS，2G+ 文件也不会把整文件读进内存。
+ * 链路：浏览器 -> <VITE_UPLOAD_ORIGIN><VITE_UPLOAD_API>/presign（拿预签名 URL，默认 /other）
+ *            -> <VITE_UPLOAD_ORIGIN><VITE_UPLOAD_API>/s3/<bucket>/<key>?签名（Flask 后端流式透传到 MinIO）
+ * VITE_UPLOAD_ORIGIN（如 http://127.0.0.1:5000）为直连 Flask 后端基址（需后端开 CORS）；
+ * 后端是 lichtblick-server 的 Flask 服务，已脱离 server.mjs；
+ * MinIO 侧无需配 CORS，2G+ 文件不整文件入内存。
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -20,7 +22,9 @@ import AwsS3 from '@uppy/aws-s3'
 import '@uppy/core/css/style.min.css'
 import '@uppy/dashboard/css/style.min.css'
 
-const UPLOAD_API = (import.meta.env.VITE_UPLOAD_API || '/upload-api').replace(/\/$/, '')
+// 直连后端基址：拼到所有上传请求前
+const UPLOAD_ORIGIN = (import.meta.env.VITE_UPLOAD_ORIGIN || '').replace(/\/$/, '')
+const UPLOAD_API = `${UPLOAD_ORIGIN}${(import.meta.env.VITE_UPLOAD_API || '/other').replace(/\/$/, '')}`
 const BUCKET = import.meta.env.VITE_MINIO_BUCKET || ''
 const DEFAULT_PREFIX = import.meta.env.VITE_UPLOAD_PREFIX || 'uploads'
 // S3/MinIO 要求单分片 >= 5MiB、最多 10000 片；2G 文件按 64MiB 约 32 片
@@ -264,8 +268,10 @@ onMounted(() => {
       }
       const data = (await res.json()) as { url?: string }
       if (!data?.url) throw new Error('签名服务未返回 url')
-      // Uppy 内部会用 new URL() 解析并去掉 query，这里必须给绝对地址
-      return { url: new URL(data.url, window.location.origin).href }
+      // Uppy 内部会用 new URL() 解析并去掉 query，这里必须给绝对地址。
+      // 直连时基址用 UPLOAD_ORIGIN（后端返回的是相对 /other/s3/...），否则用当前站点同源。
+      const base = UPLOAD_ORIGIN || window.location.origin
+      return { url: new URL(data.url, base).href }
     },
   })
 
