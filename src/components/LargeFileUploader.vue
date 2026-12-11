@@ -25,7 +25,8 @@ import '@uppy/dashboard/css/style.min.css'
 // 直连后端基址：拼到所有上传请求前
 const UPLOAD_ORIGIN = (import.meta.env.VITE_UPLOAD_ORIGIN || '').replace(/\/$/, '')
 const UPLOAD_API = `${UPLOAD_ORIGIN}${(import.meta.env.VITE_UPLOAD_API || '/other').replace(/\/$/, '')}`
-const BUCKET = import.meta.env.VITE_MINIO_BUCKET || ''
+// 上传落地桶名：从后端预签名 URL 解析，前端零配置（桶名以 [UPLOAD_MINIO] 为唯一来源）
+let uploadBucket = ''
 const DEFAULT_PREFIX = import.meta.env.VITE_UPLOAD_PREFIX || 'uploads'
 // S3/MinIO 要求单分片 >= 5MiB、最多 10000 片；2G 文件按 64MiB 约 32 片
 const CHUNK_MB = Math.max(5, Number(import.meta.env.VITE_UPLOAD_CHUNK_SIZE_MB) || 64)
@@ -271,7 +272,12 @@ onMounted(() => {
       // Uppy 内部会用 new URL() 解析并去掉 query，这里必须给绝对地址。
       // 直连时基址用 UPLOAD_ORIGIN（后端返回的是相对 /other/s3/...），否则用当前站点同源。
       const base = UPLOAD_ORIGIN || window.location.origin
-      return { url: new URL(data.url, base).href }
+      const signed = new URL(data.url, base)
+      // MinIO path-style 签名 URL：/<bucket>/<key>?...，pathname 第一段即桶名。
+      // 桶名以后端签名为准，前端不另配，避免与 [UPLOAD_MINIO] 的 bucket 不一致。
+      const firstSeg = signed.pathname.split('/').filter(Boolean)[0]
+      if (firstSeg) uploadBucket = decodeURIComponent(firstSeg)
+      return { url: signed.href }
     },
   })
 
@@ -288,7 +294,7 @@ onMounted(() => {
   uppy.on('upload-success', (file) => {
     // 用 file-added 时记录的完整 key（含目录前缀与时间戳），而非 Uppy 回调里的原始文件名
     const key = (file?.meta?.objectKey as string) || file?.name || ''
-    lastResult.value = `${BUCKET ? `${BUCKET}/` : ''}${key}`
+    lastResult.value = `${uploadBucket ? `${uploadBucket}/` : ''}${key}`
     errorMsg.value = ''
     // CompleteMultipart 已成功，Remove 会话登记，避免下次进页面误清理
     forgetSessionByKey(key)
